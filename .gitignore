@@ -8,3 +8,12 @@ build/
 *.docx
 *.pdf
 casefet_config.json
+casefet_report.txt
+bundled_tesseract/
+
+# Bundled installers / toolchain for Windows .exe build
+*.exe
+*.zip
+*.nupkg
+*.tar.gz
+get-pip.py

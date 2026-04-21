@@ -1,5 +1,6 @@
 """OCR + filename analysis for auto-categorizing documents into appendix groups."""
 
+import hashlib
 import logging
 from pathlib import Path
 
@@ -9,14 +10,41 @@ logger = logging.getLogger(__name__)
 
 
 def ocr_first_page(file_path: str, dpi: int = 150) -> str:
-    """OCR the first page of a PDF or image file. Returns extracted text."""
+    """Return text from the first page for category matching. For .eml and
+    .html files this is just the parsed body/subject, not OCR."""
+    ext = Path(file_path).suffix.lower()
+
+    if ext == '.eml':
+        try:
+            from .email_converter import eml_body_text_for_ocr
+            return eml_body_text_for_ocr(file_path)
+        except Exception as e:
+            logger.warning(f"Email parse failed for {file_path}: {e}")
+            return ''
+    if ext in ('.html', '.htm'):
+        try:
+            import re, html as html_lib
+            with open(file_path, 'rb') as f:
+                data = f.read()
+            for enc in ('utf-8', 'cp1255', 'iso-8859-8'):
+                try:
+                    text = data.decode(enc); break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                text = data.decode('utf-8', errors='replace')
+            text = re.sub(r'<[^>]+>', ' ', text)
+            return html_lib.unescape(text)
+        except Exception as e:
+            logger.warning(f"HTML parse failed for {file_path}: {e}")
+            return ''
+
     try:
         import pytesseract
     except ImportError:
         logger.warning("pytesseract not installed, skipping OCR")
         return ''
 
-    ext = Path(file_path).suffix.lower()
     try:
         if ext == '.pdf':
             import fitz
@@ -42,10 +70,14 @@ def ocr_first_page(file_path: str, dpi: int = 150) -> str:
             if img.mode != 'RGB':
                 img = img.convert('RGB')
 
-        text = pytesseract.image_to_string(img, lang='heb', config='--psm 1')
+        text = pytesseract.image_to_string(img, lang='heb', config='--oem 1 --psm 3')
         return text.strip()
     except Exception as e:
         logger.warning(f"OCR failed for {file_path}: {e}")
+        from .report import get_report
+        report = get_report()
+        if report:
+            report.add_skipped(file_path, f"OCR failed: {e}")
         return ''
 
 
@@ -100,6 +132,71 @@ def categorize_file(file_path: str, filename_desc: str, ocr_text: str) -> str | 
     return best_match if best_score >= 2 else None
 
 
+OCR_SIMILARITY_THRESHOLD = 0.85
+
+
+def detect_duplicates(files: list[Path], use_ocr: bool = False,
+                      dpi: int = 150) -> tuple[list[Path], list[tuple[str, str]], dict[str, str]]:
+    """Find duplicate files by SHA-256 hash and optionally by OCR text similarity.
+
+    Returns (unique_files, duplicates, ocr_cache) where:
+    - unique_files: deduplicated file list
+    - duplicates: list of (duplicate_name, original_name) pairs
+    - ocr_cache: dict mapping file path str -> OCR text (reuse in categorization)
+    """
+    from difflib import SequenceMatcher
+
+    # Phase 1: exact hash dedup
+    seen_hashes: dict[str, Path] = {}
+    hash_unique = []
+    duplicates = []
+
+    for f in files:
+        file_hash = hashlib.sha256(f.read_bytes()).hexdigest()
+        if file_hash in seen_hashes:
+            duplicates.append((f.name, seen_hashes[file_hash].name))
+            logger.info(f"Duplicate (identical): {f.name} == {seen_hashes[file_hash].name}")
+        else:
+            seen_hashes[file_hash] = f
+            hash_unique.append(f)
+
+    if not use_ocr:
+        return hash_unique, duplicates, {}
+
+    # Phase 2: OCR-based dedup (catches re-scans of the same document)
+    ocr_cache: dict[str, str] = {}
+    ocr_unique = []
+    ocr_texts: list[tuple[Path, str]] = []  # kept unique texts for comparison
+
+    for f in hash_unique:
+        logger.info(f"Dedup OCR: {f.name}...")
+        text = ocr_first_page(str(f), dpi)
+        ocr_cache[str(f)] = text
+
+        if not text or len(text.strip()) < 20:
+            # Not enough text to compare meaningfully
+            ocr_unique.append(f)
+            ocr_texts.append((f, text))
+            continue
+
+        is_dup = False
+        for prev_f, prev_text in ocr_texts:
+            if not prev_text or len(prev_text.strip()) < 20:
+                continue
+            ratio = SequenceMatcher(None, text, prev_text).ratio()
+            if ratio >= OCR_SIMILARITY_THRESHOLD:
+                duplicates.append((f.name, prev_f.name))
+                logger.info(f"Duplicate (OCR {ratio:.0%}): {f.name} == {prev_f.name}")
+                is_dup = True
+                break
+
+        if not is_dup:
+            ocr_unique.append(f)
+            ocr_texts.append((f, text))
+
+    return ocr_unique, duplicates, ocr_cache
+
+
 def auto_categorize_folder(folder_path: str, use_ocr: bool = True) -> list[dict]:
     """Scan folder and auto-categorize files into appendix groups.
 
@@ -117,13 +214,36 @@ def auto_categorize_folder(folder_path: str, use_ocr: bool = True) -> list[dict]
         logger.warning(f"No supported files found in {folder_path}")
         return []
 
-    # Categorize each file
+    # Report files in folder that were skipped due to unsupported extension
+    all_files = [f for f in folder.iterdir() if f.is_file()]
+    for f in all_files:
+        if f.suffix.lower() not in SUPPORTED_EXTENSIONS and f.name != 'casefet_config.json':
+            from .report import get_report
+            report = get_report()
+            if report:
+                report.add_skipped(str(f), f"Unsupported file type: {f.suffix}")
+
+    # Detect and remove duplicates (OCR dedup also caches text for reuse)
+    files, duplicates, ocr_cache = detect_duplicates(files, use_ocr=use_ocr)
+    if duplicates:
+        from .report import get_report
+        report = get_report()
+        if report:
+            for dup_name, orig_name in duplicates:
+                report.add_duplicate(dup_name, orig_name)
+        logger.info(f'נמצאו {len(duplicates)} עמודים כפולים:')
+        for dup_name, orig_name in duplicates:
+            logger.info(f'  • {dup_name} זהה ל-{orig_name}')
+    else:
+        logger.info('לא נמצאו עמודים כפולים')
+
+    # Categorize each file (reuse OCR text from dedup phase)
     file_categories = []
     for f in files:
         sort_num, desc = extract_title_from_filename(f.name)
 
-        ocr_text = ''
-        if use_ocr:
+        ocr_text = ocr_cache.get(str(f), '')
+        if use_ocr and not ocr_text:
             logger.info(f"OCR: {f.name}...")
             ocr_text = ocr_first_page(str(f))
 
@@ -135,7 +255,8 @@ def auto_categorize_folder(folder_path: str, use_ocr: bool = True) -> list[dict]
             'category': category or 'אחר',
         })
 
-    # Group by category, preserving sort order
+    # Group by category, preserving sort order.
+    # Car-insurance policy files are marked first-page-only.
     groups = {}
     group_order = []
     for fc in file_categories:
@@ -143,7 +264,8 @@ def auto_categorize_folder(folder_path: str, use_ocr: bool = True) -> list[dict]
         if cat not in groups:
             groups[cat] = []
             group_order.append(cat)
-        groups[cat].append(fc['file'])
+        entry = _policy_first_page_entry(folder / fc['file']) or fc['file']
+        groups[cat].append(entry)
 
     # Build appendices list
     appendices = []
@@ -158,3 +280,38 @@ def auto_categorize_folder(folder_path: str, use_ocr: bool = True) -> list[dict]
         })
 
     return appendices
+
+
+# Filename tokens that identify a car-insurance policy document.
+_POLICY_TOKENS = ('פוליסה', 'רשימה', 'חידוש')
+# Filename tokens that mean "vehicle license" — keep all pages for these.
+_VEHICLE_LICENSE_TOKENS = ('רישיון_רכב', 'רשיון_רכב', 'רישיון רכב', 'רשיון רכב')
+
+
+def _is_car_insurance_policy(filename: str) -> bool:
+    name = filename
+    if any(tok in name for tok in _VEHICLE_LICENSE_TOKENS):
+        return False
+    return any(tok in name for tok in _POLICY_TOKENS)
+
+
+def _policy_first_page_entry(file_path: Path):
+    """Return a first-page-only file entry dict if file is a car-insurance
+    policy PDF with more than one page, else None."""
+    if not _is_car_insurance_policy(file_path.name):
+        return None
+    if file_path.suffix.lower() != '.pdf':
+        return None
+    try:
+        import fitz
+        doc = fitz.open(str(file_path))
+        page_count = doc.page_count
+        doc.close()
+    except Exception:
+        return None
+    if page_count <= 1:
+        return None
+    return {
+        'file': file_path.name,
+        'exclude_pages': list(range(1, page_count)),
+    }

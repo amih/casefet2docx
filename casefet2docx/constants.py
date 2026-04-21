@@ -78,5 +78,9 @@ LEGAL_CATEGORIES = [
     },
 ]
 
+# Text classification threshold (non-whitespace chars to consider a page as "text")
+MIN_TEXT_CHARS = 10
+
 # Supported file extensions
-SUPPORTED_EXTENSIONS = {'.pdf', '.jpeg', '.jpg', '.png', '.tiff', '.tif', '.bmp'}
+SUPPORTED_EXTENSIONS = {'.pdf', '.jpeg', '.jpg', '.png', '.tiff', '.tif', '.bmp',
+                        '.eml', '.html', '.htm'}
