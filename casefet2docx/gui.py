@@ -379,11 +379,12 @@ class CasefetApp:
         thread.start()
 
     def _run_rearrange(self, folder: str):
-        """Load existing config, classify, show review GUI, rebuild."""
+        """Load existing config, classify, show k/d review, rebuild."""
         try:
             from .config import load_config, save_config, DEFAULT_CONFIG_NAME, resolve_files
             from .text_classifier import classify_file_pages
-            from .page_review_gui import PageReviewWindow
+            from .page_select_gui import PageSelectWindow, collect_surviving_pages
+            from .docx_builder import add_phash_exclusions_in_place
             from .report import start_report
 
             report = start_report()
@@ -400,7 +401,6 @@ class CasefetApp:
             config['starting_page'] = start_page
             save_config(config, config_path)
 
-            # Classify pages
             page_classifications = None
             if split_mode:
                 logger.info('מסווג עמודים (טקסט/תמונה)...')
@@ -413,19 +413,26 @@ class CasefetApp:
                             if idx not in set(exclude_pages):
                                 page_classifications[(file_path, idx)] = has_text
 
-            logger.info('פותח חלון סקירת עמודים...')
+            logger.info('מסנן כפילויות ועמודים ריקים...')
+            add_phash_exclusions_in_place(config, folder, dpi)
+
+            logger.info('אוסף עמודים לסקירה...')
+            pages_for_review = collect_surviving_pages(
+                config, folder, dpi, page_classifications
+            )
+            logger.info(f'מציג {len(pages_for_review)} עמודים לסקירה')
 
             def show_review():
-                review = PageReviewWindow(config, folder, page_classifications, split_mode)
-                confirmed = review.run()
+                win = PageSelectWindow(pages_for_review)
+                assignments, confirmed = win.run()
                 if not confirmed:
                     logger.info('בוטל על ידי המשתמש')
                     self._enable_buttons()
                     return
-                results = review.get_results()
                 build_thread = threading.Thread(
-                    target=self._do_build,
-                    args=(config, folder, dpi, split_mode, results),
+                    target=self._do_build_three,
+                    args=(config, folder, dpi, split_mode, assignments,
+                          page_classifications),
                     daemon=True
                 )
                 build_thread.start()
@@ -523,8 +530,8 @@ class CasefetApp:
         try:
             from .config import get_or_create_config, load_config
             from .text_classifier import classify_file_pages
-            from .page_review_gui import PageReviewWindow
-            from .docx_builder import build_docx, build_split_docx
+            from .page_select_gui import PageSelectWindow, collect_surviving_pages
+            from .docx_builder import add_phash_exclusions_in_place
             from .report import start_report
 
             report = start_report()
@@ -561,22 +568,29 @@ class CasefetApp:
                             if idx not in set(exclude_pages):
                                 page_classifications[(file_path, idx)] = has_text
 
-            # Step 3: Page review GUI (runs on main thread)
-            logger.info('פותח חלון סקירת עמודים...')
+            # Step 3: Dedup pre-pass (blank / phash / OCR) mutates config in place
+            logger.info('מסנן כפילויות ועמודים ריקים...')
+            add_phash_exclusions_in_place(config, folder, dpi)
+
+            # Step 4: Collect main-output pages (excluding image-only pages
+            # that will go to the images document) for k/d review.
+            logger.info('אוסף עמודים לסקירה...')
+            pages_for_review = collect_surviving_pages(
+                config, folder, dpi, page_classifications
+            )
+            logger.info(f'מציג {len(pages_for_review)} עמודים לסקירה')
 
             def show_review():
-                review = PageReviewWindow(config, folder, page_classifications, split_mode)
-                confirmed = review.run()
+                win = PageSelectWindow(pages_for_review)
+                assignments, confirmed = win.run()
                 if not confirmed:
                     logger.info('בוטל על ידי המשתמש')
-                    self.run_btn.configure(state='normal')
+                    self._enable_buttons()
                     return
-                # Step 4: Build DOCX(s)
-                results = review.get_results()
-                # Run build in thread
                 build_thread = threading.Thread(
-                    target=self._do_build,
-                    args=(config, folder, dpi, split_mode, results),
+                    target=self._do_build_three,
+                    args=(config, folder, dpi, split_mode, assignments,
+                          page_classifications),
                     daemon=True
                 )
                 build_thread.start()
@@ -588,31 +602,48 @@ class CasefetApp:
             self.root.after(0, lambda: messagebox.showerror(_bidi('שגיאה'), str(e)))
             self.root.after(0, lambda: self.run_btn.configure(state='normal'))
 
-    def _do_build(self, config, folder, dpi, split_mode, results):
-        """Build the DOCX file(s)."""
+    def _do_build_three(self, config, folder, dpi, split_mode,
+                        assignments, page_classifications):
+        """Build main + images + deleted DOCX files from k/d review results."""
         try:
-            from .docx_builder import build_docx, build_split_docx
+            from .docx_builder import build_three_docs
             from .report import finish_report
 
-            output_path = str(Path(folder) / 'casefet_output.docx')
+            main_output = str(Path(folder) / 'casefet_output.docx')
+            images_output = str(Path(folder) / 'casefet_output_images.docx')
+            deleted_output = str(Path(folder) / 'casefet_deleted_pages.docx')
 
-            if split_mode:
-                logger.info('בונה שני מסמכי DOCX...')
-                build_split_docx(
-                    config, folder, output_path,
-                    page_assignments=results['page_assignments'],
-                    images_order=results['images_order'],
-                    dpi=dpi,
-                )
-            else:
-                logger.info('בונה מסמך DOCX...')
-                build_docx(config, folder, output_path, dpi)
+            # Compose the full page_assignments map. Start from image-only
+            # classifications ('images'), then overlay user keep/delete for
+            # text pages. Anything unmapped defaults to 'keep'.
+            full_assignments: dict = {}
+            if split_mode and page_classifications:
+                for key, has_text in page_classifications.items():
+                    if not has_text:
+                        full_assignments[key] = 'images'
+            for key, v in assignments.items():
+                full_assignments[key] = v  # 'keep' or 'delete'
+
+            logger.info('בונה מסמכי DOCX...')
+            build_three_docs(
+                config, folder,
+                main_output, images_output, deleted_output,
+                page_assignments=full_assignments, dpi=dpi,
+            )
 
             report_path = finish_report(folder)
-            logger.info(f'הושלם: {output_path}')
-            msg = f'הקובץ נוצר בהצלחה!\n{output_path}'
+            kept = sum(1 for v in full_assignments.values() if v == 'keep')
+            deleted = sum(1 for v in full_assignments.values() if v == 'delete')
+            imgs = sum(1 for v in full_assignments.values() if v == 'images')
+            logger.info(f'הושלם. נשמרו: {kept}, נמחקו: {deleted}, תמונות: {imgs}')
+            msg = (f'הקובץ נוצר בהצלחה!\n\n'
+                   f'ראשי: {main_output}\n')
+            if imgs:
+                msg += f'תמונות: {images_output}\n'
+            if deleted:
+                msg += f'נמחקו: {deleted_output}\n'
             if report_path:
-                msg += f'\n\nדוח: {report_path}'
+                msg += f'\nדוח: {report_path}'
             self.root.after(0, lambda: messagebox.showinfo(_bidi('הושלם'), _bidi(msg)))
 
         except Exception as e:

@@ -32,6 +32,15 @@ def set_hebrew_font(run, font_name=FONT_HEBREW, size_pt=None):
         rPr.append(rFonts)
     rFonts.set(qn('w:cs'), font_name)
     rFonts.set(qn('w:hint'), 'cs')
+    # Word uses w:szCs (complex-script size) for Hebrew/Arabic glyphs; without
+    # it run.font.size (w:sz) is ignored and text renders at the default size.
+    # Value is in half-points.
+    if size_pt is not None:
+        szCs = rPr.find(qn('w:szCs'))
+        if szCs is None:
+            szCs = OxmlElement('w:szCs')
+            rPr.append(szCs)
+        szCs.set(qn('w:val'), str(int(size_pt * 2)))
 
 
 def set_table_rtl(table):

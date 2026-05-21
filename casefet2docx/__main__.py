@@ -10,7 +10,10 @@ from pathlib import Path
 
 from .tesseract_setup import configure_tesseract
 from .config import get_or_create_config, save_config, load_config
-from .docx_builder import build_docx, build_split_docx
+from .docx_builder import (
+    build_docx, build_split_docx, build_three_docs,
+    add_phash_exclusions_in_place,
+)
 from .report import start_report, finish_report
 
 logging.basicConfig(
@@ -82,7 +85,8 @@ def run_pipeline(folder_path: str, config_path: str = None,
     if not output_path:
         output_path = str(folder / 'casefet_output.docx')
 
-    # Classify pages if split mode
+    # Classify pages if split mode (text vs image-only routing for the
+    # images output document).
     page_classifications = None
     if split_images:
         from .text_classifier import classify_file_pages
@@ -98,31 +102,54 @@ def run_pipeline(folder_path: str, config_path: str = None,
                     if idx not in set(exclude_pages):
                         page_classifications[(file_path, idx)] = has_text
 
-    # Page review GUI (unless auto or no-gui-review)
-    review_results = None
-    if not auto and not no_gui_review:
-        try:
-            from .page_review_gui import PageReviewWindow
-            review = PageReviewWindow(config, folder_path, page_classifications, split_images)
-            confirmed = review.run()
-            if not confirmed:
-                logger.info("Cancelled by user")
-                return
-            review_results = review.get_results()
-        except ImportError:
-            logger.warning("tkinter not available, skipping page review")
+    interactive = not auto and not no_gui_review
 
-    # Build DOCX
-    if split_images and review_results:
-        logger.info("Building split DOCX files...")
-        build_split_docx(
-            config, folder_path, output_path,
-            page_assignments=review_results['page_assignments'],
-            images_order=review_results['images_order'],
-            dpi=dpi,
+    if interactive:
+        from .page_select_gui import PageSelectWindow, collect_surviving_pages
+
+        logger.info('Running dedup pre-pass (blank/phash/OCR)…')
+        add_phash_exclusions_in_place(config, folder_path, dpi)
+        pages = collect_surviving_pages(
+            config, folder_path, dpi, page_classifications
         )
-    elif split_images and page_classifications:
-        # Auto mode with split — use classification directly
+        logger.info(f'{len(pages)} surviving pages for manual review')
+        win = PageSelectWindow(pages)
+        assignments, confirmed = win.run()
+        if not confirmed:
+            logger.info('Cancelled by user')
+            return
+
+        # Compose full assignments: image-only pages → 'images', then
+        # overlay user keep/delete for text pages.
+        full_assignments: dict = {}
+        if split_images and page_classifications:
+            for key, has_text in page_classifications.items():
+                if not has_text:
+                    full_assignments[key] = 'images'
+        full_assignments.update(assignments)
+
+        images_output = str(folder / 'casefet_output_images.docx')
+        deleted_output = str(folder / 'casefet_deleted_pages.docx')
+        build_three_docs(
+            config, folder_path,
+            output_path, images_output, deleted_output,
+            page_assignments=full_assignments, dpi=dpi,
+        )
+        report_path = finish_report(folder_path)
+        kept = sum(1 for v in full_assignments.values() if v == 'keep')
+        deleted = sum(1 for v in full_assignments.values() if v == 'delete')
+        imgs = sum(1 for v in full_assignments.values() if v == 'images')
+        print(f'\nMain: {output_path}  ({kept} kept)')
+        if imgs:
+            print(f'Images: {images_output}  ({imgs} pages)')
+        if deleted:
+            print(f'Deleted: {deleted_output}  ({deleted} pages)')
+        if report_path:
+            print(f'Report: {report_path}')
+        return
+
+    # Non-interactive: auto build from current config + classification.
+    if split_images and page_classifications:
         page_assignments = {k: ('text' if v else 'images')
                             for k, v in page_classifications.items()}
         images_order = [k for k, v in page_classifications.items() if not v]

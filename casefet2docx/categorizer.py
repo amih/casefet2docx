@@ -237,49 +237,103 @@ def auto_categorize_folder(folder_path: str, use_ocr: bool = True) -> list[dict]
     else:
         logger.info('לא נמצאו עמודים כפולים')
 
-    # Categorize each file (reuse OCR text from dedup phase)
-    file_categories = []
+    # Per-page categorization: each page's category is determined
+    # independently so a single multi-page file can split across appendices.
+    # eml/html files are treated as one unit (first-page text).
+    file_entries = []  # list of (sort_num, filename, path, total_pages, {page_idx: category})
     for f in files:
         sort_num, desc = extract_title_from_filename(f.name)
+        filename = f.name
+        total_pages, page_cats = _categorize_file_pages(
+            f, desc, ocr_cache.get(str(f), ''), use_ocr
+        )
+        file_entries.append((sort_num, filename, f, total_pages, page_cats))
 
-        ocr_text = ocr_cache.get(str(f), '')
-        if use_ocr and not ocr_text:
-            logger.info(f"OCR: {f.name}...")
-            ocr_text = ocr_first_page(str(f))
+    # Group (file, page) pairs by category, preserving file sort order.
+    groups: dict[str, list[tuple[int, str, list[int], int]]] = {}
+    group_order: list[str] = []
+    for sort_num, filename, f, total_pages, page_cats in file_entries:
+        # Car-insurance policy PDFs: keep only page 0 regardless of per-page
+        # categorization — the rest is boilerplate.
+        policy_entry = _policy_first_page_entry(f)
+        if policy_entry is not None:
+            cat = page_cats.get(0, 'אחר')
+            groups.setdefault(cat, []).append((sort_num, filename, [0], total_pages))
+            if cat not in group_order:
+                group_order.append(cat)
+            continue
 
-        category = categorize_file(str(f), desc, ocr_text)
-        file_categories.append({
-            'file': f.name,
-            'sort_num': sort_num,
-            'desc': desc,
-            'category': category or 'אחר',
-        })
+        by_cat: dict[str, list[int]] = {}
+        for p in range(total_pages):
+            c = page_cats.get(p, 'אחר')
+            by_cat.setdefault(c, []).append(p)
+        for cat, pages in by_cat.items():
+            groups.setdefault(cat, []).append((sort_num, filename, pages, total_pages))
+            if cat not in group_order:
+                group_order.append(cat)
 
-    # Group by category, preserving sort order.
-    # Car-insurance policy files are marked first-page-only.
-    groups = {}
-    group_order = []
-    for fc in file_categories:
-        cat = fc['category']
-        if cat not in groups:
-            groups[cat] = []
-            group_order.append(cat)
-        entry = _policy_first_page_entry(folder / fc['file']) or fc['file']
-        groups[cat].append(entry)
+    # 'אחר' (uncategorized) always sorts last so structured categories come first.
+    if 'אחר' in group_order:
+        group_order.remove('אחר')
+        group_order.append('אחר')
 
-    # Build appendices list
     appendices = []
     for i, cat_title in enumerate(group_order):
         if i >= len(HEBREW_LETTERS):
             logger.warning(f"Too many categories ({len(group_order)}), max {len(HEBREW_LETTERS)}")
             break
+        files_in_cat = sorted(groups[cat_title], key=lambda x: (x[0], x[1]))
+        out_files = []
+        for _, filename, pages, total in files_in_cat:
+            if len(pages) == total:
+                out_files.append(filename)  # whole file
+            else:
+                excl = [p for p in range(total) if p not in set(pages)]
+                out_files.append({'file': filename, 'exclude_pages': sorted(excl)})
         appendices.append({
             'letter': HEBREW_LETTERS[i],
             'title': cat_title,
-            'files': groups[cat_title],
+            'files': out_files,
         })
 
     return appendices
+
+
+def _categorize_file_pages(f: Path, desc: str, first_page_ocr: str,
+                           use_ocr: bool) -> tuple[int, dict[int, str]]:
+    """Return (total_pages, {page_idx: category}) for a file.
+
+    PDFs with more than one page get per-page OCR + categorization.
+    Single-page files and eml/html use the first-page text only.
+    """
+    ext = f.suffix.lower()
+    if ext == '.pdf':
+        try:
+            import fitz
+            doc = fitz.open(str(f))
+            n = doc.page_count
+            doc.close()
+        except Exception as e:
+            logger.warning(f'page count failed for {f.name}: {e}')
+            return 1, {0: categorize_file(str(f), desc, first_page_ocr) or 'אחר'}
+
+        if n <= 1 or not use_ocr:
+            cat = categorize_file(str(f), desc, first_page_ocr) or 'אחר'
+            return max(n, 1), {p: cat for p in range(max(n, 1))}
+
+        logger.info(f'OCR per-page: {f.name} ({n} pages)…')
+        from .ocr_cache import ocr_page
+        page_cats: dict[int, str] = {}
+        for p in range(n):
+            text = ocr_page(str(f), p) or ''
+            if p == 0 and first_page_ocr and len(first_page_ocr) > len(text):
+                text = first_page_ocr
+            page_cats[p] = categorize_file(str(f), desc, text) or 'אחר'
+        return n, page_cats
+
+    # eml/html/image — single-unit categorization
+    cat = categorize_file(str(f), desc, first_page_ocr) or 'אחר'
+    return 1, {0: cat}
 
 
 # Filename tokens that identify a car-insurance policy document.
