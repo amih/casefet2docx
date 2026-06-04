@@ -51,6 +51,9 @@ all_hiddenimports = (
         'lxml._elementpath',
         # pytesseract
         'pytesseract',
+        # imagehash + numpy (perceptual-hash dedup)
+        'imagehash',
+        'numpy',
         # tkinter
         'tkinter',
         'tkinter.ttk',
