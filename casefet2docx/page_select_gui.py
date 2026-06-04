@@ -55,7 +55,7 @@ class PageSelectWindow:
         # Instructions
         tk.Label(
             self.root,
-            text='k = keep  |  d = delete  |  ←/→ or n/p = navigate (no change)  |  Esc = cancel',
+            text='k = keep  |  d = delete this + all trailing pages of same PDF  |  ←/→ or n/p = navigate (no change)  |  Esc = cancel',
             font=('Arial', 11), bg='#34495e', fg='#ecf0f1', pady=4,
         ).pack(fill=tk.X)
 
@@ -141,11 +141,37 @@ class PageSelectWindow:
         self._advance()
 
     def _delete(self, _event=None):
+        """Delete the current page AND every trailing page of the SAME PDF.
+
+        For many case PDFs only the first page matters and the rest are
+        irrelevant trailing pages, so one 'd' on the first unwanted page
+        skips the entire remainder of that file."""
         if self.idx >= len(self.pages):
             return
         fp, pi, *_ = self.pages[self.idx]
-        self.assignments[(fp, pi)] = 'delete'
-        self._advance()
+        # Mark this page and all later pages of the same file as delete.
+        n = 0
+        for ofp, opi, *_ in self.pages:
+            if ofp == fp and opi >= pi:
+                self.assignments[(ofp, opi)] = 'delete'
+                n += 1
+        if n > 1:
+            logger.info(f'deleted {n} pages of {Path(fp).name} (p.{pi + 1}+)')
+        # Advance past every page we just deleted for this file.
+        self.idx += 1
+        while self.idx < len(self.pages):
+            ofp, opi, *_ = self.pages[self.idx]
+            if ofp == fp and opi >= pi:
+                self.idx += 1
+            else:
+                break
+        if self.idx >= len(self.pages):
+            for fp2, pi2, *_ in self.pages:
+                self.assignments.setdefault((fp2, pi2), 'keep')
+            self.confirmed = True
+            self.root.destroy()
+            return
+        self._show_current()
 
     def _advance(self):
         self.idx += 1

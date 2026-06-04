@@ -219,6 +219,20 @@ def run_rebuild(folder_path: str, starting_page: int = 4, dpi: int = 150,
         print(f"Report: {report_path}")
 
 
+def _gui_confirm(title: str, message: str) -> bool:
+    """Yes/No dialog used to confirm the VC++ runtime install in GUI mode."""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        ans = messagebox.askyesno(title, message)
+        root.destroy()
+        return bool(ans)
+    except Exception:
+        return True  # no GUI available — just proceed with the install
+
+
 def main():
     configure_tesseract()
 
@@ -239,6 +253,14 @@ def main():
     parser.add_argument('--no-gui', action='store_true', help='Run in CLI mode without the GUI')
 
     args = parser.parse_args()
+
+    # Best-effort: make sure the Microsoft VC++ runtime is present (Windows
+    # only; no-op elsewhere). Silent in CLI mode, prompts in GUI mode.
+    try:
+        from .vcredist import ensure_vcredist
+        ensure_vcredist(ask=None if args.no_gui else _gui_confirm)
+    except Exception as e:
+        logger.warning(f'VC++ runtime check skipped: {e}')
 
     if not args.no_gui:
         run_gui()
